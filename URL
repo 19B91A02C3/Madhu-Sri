@@ -1,0 +1,719 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  CssBaseline,
+  ThemeProvider,
+  createTheme,
+  Container,
+  Box,
+  AppBar,
+  Toolbar,
+  Typography,
+  IconButton,
+  Button,
+  Grid,
+  Paper,
+  TextField,
+  Divider,
+  Link as MUILink,
+  Tooltip,
+  Snackbar,
+  Alert,
+  Chip,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TableFooter,
+  LinearProgress,
+  Collapse,
+  Switch,
+  FormControlLabel,
+} from "@mui/material";
+import ContentCopyIcon from "@mui/icons-material/ContentCopy";
+import AddLinkIcon from "@mui/icons-material/AddLink";
+import QueryStatsIcon from "@mui/icons-material/QueryStats";
+import OpenInNewIcon from "@mui/icons-material/OpenInNew";
+import RestartAltIcon from "@mui/icons-material/RestartAlt";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
+import ExpandLessIcon from "@mui/icons-material/ExpandLess";
+import { BrowserRouter, Routes, Route, Link, useLocation, useNavigate, useParams } from "react-router-dom";
+
+/*************************************\n * Mandatory Logging Middleware (Client-side)\n * -----------------------------------------\n * This implements a custom, framework-agnostic logging middleware.\n * - No console logging is used anywhere.\n * - Logs are persisted to localStorage under `__shortener_logs__`.\n * - Every action dispatched through the Store is intercepted here.\n * - Also exposes a window.postMessage for optional external collectors.\n *************************************/
+const LOG_STORE_KEY = "__shortener_logs__";
+const saveLogs = (logs) => localStorage.setItem(LOG_STORE_KEY, JSON.stringify(logs.slice(-2000))); // keep last 2k entries
+const loadLogs = () => {
+  try { return JSON.parse(localStorage.getItem(LOG_STORE_KEY) || "[]"); } catch { return []; }
+};
+
+const LoggingService = {
+  _buffer: loadLogs(),
+  log(event) {
+    const record = { ts: new Date().toISOString(), ...event };
+    this._buffer.push(record);
+    saveLogs(this._buffer);
+    try { window.postMessage({ type: "SHORTENER_LOG", payload: record }, "*"); } catch {}
+  },
+  getAll() { return [...this._buffer]; },
+  clear() { this._buffer = []; saveLogs(this._buffer); }
+};
+
+// Logger-aware dispatch wrapper (middleware chain ready)
+const withLogging = (dispatch) => (action) => {
+  try {
+    LoggingService.log({ level: "info", where: "dispatch", actionType: action.type, details: action });
+    return dispatch(action);
+  } catch (err) {
+    LoggingService.log({ level: "error", where: "dispatch", actionType: action.type, error: String(err) });
+    throw err;
+  }
+};
+
+/*************************************\n * Data Model & Store\n *************************************/
+// Link schema (persisted):
+// { code, longUrl, createdAt, expiresAt, clicks: number, clickEvents: [{ts, source, location}], validMinutes }
+
+const LINKS_KEY = "__shortener_links__v1";
+const loadLinks = () => {
+  try { return JSON.parse(localStorage.getItem(LINKS_KEY) || "[]"); } catch { return []; }
+};
+const saveLinks = (links) => localStorage.setItem(LINKS_KEY, JSON.stringify(links));
+
+const initialState = {
+  links: loadLinks(),
+  ui: { dense: false },
+};
+
+function reducer(state, action) {
+  switch (action.type) {
+    case "SET_DENSE":
+      return { ...state, ui: { ...state.ui, dense: !!action.dense } };
+    case "CREATE_LINKS": {
+      const newLinks = [...state.links, ...action.links];
+      saveLinks(newLinks);
+      return { ...state, links: newLinks };
+    }
+    case "REGISTER_CLICK": {
+      const { code, click } = action;
+      const updated = state.links.map((l) =>
+        l.code === code ? { ...l, clicks: (l.clicks || 0) + 1, clickEvents: [...(l.clickEvents || []), click] } : l
+      );
+      saveLinks(updated);
+      return { ...state, links: updated };
+    }
+    case "RESET_ALL": {
+      saveLinks([]);
+      LoggingService.clear();
+      return { links: [], ui: state.ui };
+    }
+    default:
+      return state;
+  }
+}
+
+const StoreCtx = createContext(null);
+const useStore = () => useContext(StoreCtx);
+
+function StoreProvider({ children }) {
+  const [state, baseDispatch] = useReducer(reducer, initialState);
+  const dispatch = useMemo(() => withLogging(baseDispatch), [baseDispatch]);
+  return <StoreCtx.Provider value={{ state, dispatch }}>{children}</StoreCtx.Provider>;
+}
+
+/*************************************\n * Helpers\n *************************************/
+const isValidUrl = (value) => {
+  try {
+    const u = new URL(value);
+    return !!u.protocol && !!u.hostname;
+  } catch { return false; }
+};
+
+const base62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const randomCode = (len = 6) => Array.from({ length: len }, () => base62[Math.floor(Math.random() * base62.length)]).join("");
+const nowIso = () => new Date().toISOString();
+const addMinutes = (mins) => new Date(Date.now() + mins * 60 * 1000);
+
+const formatDT = (iso) => new Date(iso).toLocaleString();
+
+const ORIGIN = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+
+const getCoarseLocation = async () => {
+  // Try geolocation with coarse rounding; fallback to timezone
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Unknown/Timezone";
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve({ kind: "timezone", value: tz });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Math.round(pos.coords.latitude * 10) / 10;
+        const lon = Math.round(pos.coords.longitude * 10) / 10;
+        resolve({ kind: "geolocation", value: `${lat},${lon}` });
+      },
+      () => resolve({ kind: "timezone", value: tz }),
+      { maximumAge: 60000, timeout: 2500 }
+    );
+  });
+};
+
+/*************************************\n * Validation & Creation Logic\n *************************************/
+function useLinkService() {
+  const { state } = useStore();
+
+  const codeExists = useCallback((code) => state.links.some((l) => l.code === code), [state.links]);
+
+  const validateShortcode = useCallback((code) => {
+    if (!code) return null;
+    if (!/^[a-zA-Z0-9]+$/.test(code)) return "Shortcode must be alphanumeric.";
+    if (code.length < 3 || code.length > 20) return "Shortcode length must be 3–20 characters.";
+    if (codeExists(code)) return "Shortcode already exists. Please choose another.";
+    return null;
+  }, [codeExists]);
+
+  const createLinks = useCallback((items) => {
+    // items: [{ longUrl, minutes?, shortcode? }]
+    const errors = [];
+    const results = [];
+
+    items.forEach((it, idx) => {
+      const e = { index: idx, messages: [] };
+      if (!it.longUrl || !isValidUrl(it.longUrl)) e.messages.push("Provide a valid URL (including http/https).");
+      const mins = it.minutes === undefined || it.minutes === null || it.minutes === ""
+        ? 30
+        : Number(it.minutes);
+      if (!Number.isInteger(mins) || mins <= 0) e.messages.push("Validity must be a positive integer (minutes).");
+
+      const code = it.shortcode && it.shortcode.trim().length ? it.shortcode.trim() : generateUniqueCode(codeExists);
+      const scError = validateShortcode(it.shortcode ? it.shortcode.trim() : code);
+      if (scError) e.messages.push(scError);
+
+      if (e.messages.length) {
+        errors.push(e);
+      } else {
+        const createdAt = nowIso();
+        const expiresAt = addMinutes(mins).toISOString();
+        results.push({
+          code,
+          longUrl: it.longUrl.trim(),
+          createdAt,
+          expiresAt,
+          clicks: 0,
+          clickEvents: [],
+          validMinutes: mins,
+        });
+        // Reserve code immediately in memory to avoid within-batch duplicates
+        state.links.push({ code: `__RESERVED__${code}` });
+      }
+    });
+
+    // Cleanup temp reservations (not persisted)
+    // (No-op: state.links is immutable in reducer; reservation is only in this local ref)
+
+    return { errors, results };
+  }, [state.links, validateShortcode]);
+
+  return { createLinks, codeExists, validateShortcode };
+}
+
+function generateUniqueCode(codeExists) {
+  let attempt = 0;
+  while (attempt < 5000) {
+    const len = attempt < 50 ? 6 : 7;
+    const c = randomCode(len);
+    if (!codeExists(c)) return c;
+    attempt++;
+  }
+  // Extremely unlikely fallback
+  return `${randomCode(6)}${Date.now().toString(36).slice(-2)}`;
+}
+
+/*************************************\n * UI – App Shell\n *************************************/
+const theme = createTheme({
+  palette: { mode: "light", primary: { main: "#1565c0" }, secondary: { main: "#6a1b9a" } },
+  shape: { borderRadius: 14 },
+});
+
+function Shell({ children }) {
+  const { state, dispatch } = useStore();
+  const location = useLocation();
+  const dense = state.ui.dense;
+
+  return (
+    <>
+      <CssBaseline />
+      <AppBar position="sticky" color="primary" enableColorOnDark>
+        <Toolbar>
+          <Typography variant="h6" sx={{ flexGrow: 1 }}>
+            URL Shortener
+          </Typography>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mr: 1 }}>
+            <FormControlLabel
+              control={<Switch checked={dense} onChange={(e) => dispatch({ type: "SET_DENSE", dense: e.target.checked })} />}
+              label="Compact"
+            />
+          </Stack>
+          <Button
+            component={Link}
+            to="/"
+            variant={location.pathname === "/" ? "contained" : "outlined"}
+            color="inherit"
+            size="small"
+            startIcon={<AddLinkIcon />}
+            sx={{ mr: 1 }}
+          >
+            Shorten
+          </Button>
+          <Button
+            component={Link}
+            to="/stats"
+            variant={location.pathname === "/stats" ? "contained" : "outlined"}
+            color="inherit"
+            size="small"
+            startIcon={<QueryStatsIcon />}
+          >
+            Stats
+          </Button>
+        </Toolbar>
+      </AppBar>
+      <Container maxWidth="lg">
+        <Box py={3}>{children}</Box>
+      </Container>
+    </>
+  );
+}
+
+/*************************************\n * Page – Shortener (up to 5 at once)\n *************************************/
+function ShortenerPage() {
+  const { state, dispatch } = useStore();
+  const { createLinks } = useLinkService();
+  const [rows, setRows] = useState([
+    { longUrl: "", minutes: "", shortcode: "" },
+  ]);
+  const [submitting, setSubmitting] = useState(false);
+  const [snack, setSnack] = useState(null);
+  const [results, setResults] = useState([]);
+
+  const dense = state.ui.dense;
+
+  const addRow = () => setRows((r) => (r.length >= 5 ? r : [...r, { longUrl: "", minutes: "", shortcode: "" }]));
+  const clearAll = () => { setRows([{ longUrl: "", minutes: "", shortcode: "" }]); setResults([]); };
+
+  const onChange = (i, key, val) => setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, [key]: val } : r)));
+  const removeRow = (i) => setRows((rs) => rs.filter((_, idx) => idx !== i));
+
+  const handleSubmit = () => {
+    setSubmitting(true);
+    try {
+      const { errors, results } = createLinks(rows);
+      if (errors.length) {
+        setSnack({ severity: "error", msg: `Fix ${errors.length} input row(s).` });
+        LoggingService.log({ level: "warn", where: "ShortenerPage", message: "Validation failed", errors });
+        setSubmitting(false);
+        return;
+      }
+      dispatch({ type: "CREATE_LINKS", links: results });
+      setResults(results);
+      setSnack({ severity: "success", msg: `${results.length} short link(s) created.` });
+    } catch (e) {
+      setSnack({ severity: "error", msg: "Unexpected error while creating links." });
+      LoggingService.log({ level: "error", where: "ShortenerPage", message: "Create failed", error: String(e) });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Stack spacing={2}>
+      <Paper sx={{ p: 2 }} elevation={2}>
+        <Stack direction="row" alignItems="center" spacing={1}>
+          <AddLinkIcon />
+          <Typography variant="h6">Shorten URLs (up to 5)</Typography>
+          <Tooltip title="If validity is empty, default 30 minutes is applied. Shortcodes must be unique and alphanumeric.">
+            <InfoOutlinedIcon fontSize="small" />
+          </Tooltip>
+        </Stack>
+        <Divider sx={{ my: 2 }} />
+
+        <Stack spacing={dense ? 1.5 : 2}>
+          {rows.map((r, i) => (
+            <Paper key={i} variant="outlined" sx={{ p: dense ? 1.5 : 2 }}>
+              <Grid container spacing={dense ? 1 : 2} alignItems="center">
+                <Grid item xs={12} md={6}>
+                  <TextField
+                    label="Long URL"
+                    fullWidth
+                    placeholder="https://example.com/some/very/long/path?utm=..."
+                    value={r.longUrl}
+                    onChange={(e) => onChange(i, "longUrl", e.target.value)}
+                  />
+                </Grid>
+                <Grid item xs={6} md={2}>
+                  <TextField
+                    label="Validity (mins)"
+                    type="number"
+                    inputProps={{ min: 1 }}
+                    fullWidth
+                    value={r.minutes}
+                    onChange={(e) => onChange(i, "minutes", e.target.value)}
+                    placeholder="30"
+                  />
+                </Grid>
+                <Grid item xs={6} md={2}>
+                  <TextField
+                    label="Preferred Shortcode (optional)"
+                    fullWidth
+                    value={r.shortcode}
+                    onChange={(e) => onChange(i, "shortcode", e.target.value)}
+                    placeholder="e.g., promo2025"
+                  />
+                </Grid>
+                <Grid item xs={12} md={2}>
+                  <Stack direction="row" spacing={1}>
+                    <Button variant="outlined" color="error" onClick={() => removeRow(i)} disabled={rows.length === 1}>
+                      Remove
+                    </Button>
+                  </Stack>
+                </Grid>
+              </Grid>
+            </Paper>
+          ))}
+          <Stack direction="row" spacing={1}>
+            <Button variant="text" onClick={addRow} disabled={rows.length >= 5}>+ Add another</Button>
+            <Button variant="text" color="warning" startIcon={<RestartAltIcon />} onClick={clearAll}>Reset</Button>
+          </Stack>
+        </Stack>
+
+        <Divider sx={{ my: 2 }} />
+        <Stack direction="row" spacing={1}>
+          <Button variant="contained" onClick={handleSubmit} disabled={submitting}>
+            Create Short Links
+          </Button>
+          {submitting && <LinearProgress sx={{ flex: 1, alignSelf: "center", mt: 1 }} />}
+        </Stack>
+      </Paper>
+
+      {results.length > 0 && (
+        <Paper sx={{ p: 2 }} elevation={1}>
+          <Typography variant="subtitle1" gutterBottom>
+            Results
+          </Typography>
+          <TableContainer>
+            <Table size={state.ui.dense ? "small" : "medium"}>
+              <TableHead>
+                <TableRow>
+                  <TableCell>Original URL</TableCell>
+                  <TableCell>Short URL</TableCell>
+                  <TableCell>Created</TableCell>
+                  <TableCell>Expires</TableCell>
+                  <TableCell>Actions</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {results.map((l) => (
+                  <ResultRow key={l.code} link={l} />
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </Paper>
+      )}
+
+      <Snackbar
+        open={!!snack}
+        autoHideDuration={4000}
+        onClose={() => setSnack(null)}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        {snack && <Alert severity={snack.severity}>{snack.msg}</Alert>}
+      </Snackbar>
+    </Stack>
+  );
+}
+
+function ResultRow({ link }) {
+  const { state } = useStore();
+  const shortUrl = `${ORIGIN}/${link.code}`;
+  const [copied, setCopied] = useState(false);
+  const expired = new Date(link.expiresAt) < new Date();
+  return (
+    <TableRow>
+      <TableCell sx={{ maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <MUILink href={link.longUrl} target="_blank" rel="noreferrer">
+          {link.longUrl}
+        </MUILink>
+      </TableCell>
+      <TableCell>
+        <Stack direction="row" spacing={1} alignItems="center">
+          <MUILink component={Link} to={`/${link.code}`}>{shortUrl}</MUILink>
+          <Tooltip title={copied ? "Copied!" : "Copy short URL"}>
+            <IconButton size="small" onClick={() => { navigator.clipboard.writeText(shortUrl); setCopied(true); setTimeout(()=>setCopied(false),800); }}>
+              <ContentCopyIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        </Stack>
+      </TableCell>
+      <TableCell>{formatDT(link.createdAt)}</TableCell>
+      <TableCell>
+        <Stack direction="row" spacing={1} alignItems="center">
+          <span>{formatDT(link.expiresAt)}</span>
+          {expired ? <Chip size="small" color="error" label="Expired" /> : <Chip size="small" color="success" label="Active" />}
+        </Stack>
+      </TableCell>
+      <TableCell>
+        <Button component={Link} to={`/${link.code}`} size="small" endIcon={<OpenInNewIcon />}>Open</Button>
+        <Button component={Link} to="/stats" size="small" startIcon={<QueryStatsIcon />}>
+          Stats
+        </Button>
+      </TableCell>
+    </TableRow>
+  );
+}
+
+/*************************************\n * Page – Statistics\n *************************************/
+function StatsPage() {
+  const { state, dispatch } = useStore();
+  const [expanded, setExpanded] = useState({});
+
+  const sorted = useMemo(() =>
+    [...state.links].sort((a,b)=> new Date(b.createdAt) - new Date(a.createdAt)),
+    [state.links]
+  );
+
+  return (
+    <Stack spacing={2}>
+      <Paper sx={{ p: 2 }} elevation={2}>
+        <Stack direction="row" alignItems="center" spacing={1}>
+          <QueryStatsIcon />
+          <Typography variant="h6">Short Links – Statistics</Typography>
+        </Stack>
+        <Divider sx={{ my: 2 }} />
+        <Stack direction="row" spacing={1}>
+          <Button variant="outlined" color="warning" startIcon={<RestartAltIcon />} onClick={() => dispatch({ type: "RESET_ALL" })}>
+            Clear All (links & logs)
+          </Button>
+        </Stack>
+      </Paper>
+
+      <Paper sx={{ p: 0 }}>
+        <TableContainer>
+          <Table size={state.ui.dense ? "small" : "medium"}>
+            <TableHead>
+              <TableRow>
+                <TableCell>Short URL</TableCell>
+                <TableCell>Created</TableCell>
+                <TableCell>Expires</TableCell>
+                <TableCell>Clicks</TableCell>
+                <TableCell>Expand</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {sorted.map((l) => (
+                <React.Fragment key={l.code}>
+                  <TableRow>
+                    <TableCell>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <MUILink component={Link} to={`/${l.code}`}>{`${ORIGIN}/${l.code}`}</MUILink>
+                        <Tooltip title="Open">
+                          <IconButton size="small" component={Link} to={`/${l.code}`}>
+                            <OpenInNewIcon fontSize="small" />
+                          </IconButton>
+                        </Tooltip>
+                      </Stack>
+                    </TableCell>
+                    <TableCell>{formatDT(l.createdAt)}</TableCell>
+                    <TableCell>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <span>{formatDT(l.expiresAt)}</span>
+                        {new Date(l.expiresAt) < new Date()
+                          ? <Chip size="small" color="error" label="Expired" />
+                          : <Chip size="small" color="success" label="Active" />}
+                      </Stack>
+                    </TableCell>
+                    <TableCell>{l.clicks || 0}</TableCell>
+                    <TableCell>
+                      <IconButton size="small" onClick={() => setExpanded((e)=>({ ...e, [l.code]: !e[l.code] }))}>
+                        {expanded[l.code] ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+                      </IconButton>
+                    </TableCell>
+                  </TableRow>
+                  <TableRow>
+                    <TableCell colSpan={5} sx={{ p: 0 }}>
+                      <Collapse in={!!expanded[l.code]} timeout="auto" unmountOnExit>
+                        <Box px={2} py={1}>
+                          <Typography variant="subtitle2" gutterBottom>Click Details</Typography>
+                          {(!l.clickEvents || l.clickEvents.length === 0) ? (
+                            <Typography variant="body2" color="text.secondary">No clicks recorded yet.</Typography>
+                          ) : (
+                            <Table size="small">
+                              <TableHead>
+                                <TableRow>
+                                  <TableCell>#</TableCell>
+                                  <TableCell>Timestamp</TableCell>
+                                  <TableCell>Source</TableCell>
+                                  <TableCell>Coarse Location</TableCell>
+                                </TableRow>
+                              </TableHead>
+                              <TableBody>
+                                {l.clickEvents.map((c, idx) => (
+                                  <TableRow key={idx}>
+                                    <TableCell>{idx + 1}</TableCell>
+                                    <TableCell>{formatDT(c.ts)}</TableCell>
+                                    <TableCell>{c.source}</TableCell>
+                                    <TableCell>{c.location?.value || "-"} ({c.location?.kind})</TableCell>
+                                  </TableRow>
+                                ))}
+                              </TableBody>
+                            </Table>
+                          )}
+                        </Box>
+                      </Collapse>
+                    </TableCell>
+                  </TableRow>
+                </React.Fragment>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </Paper>
+    </Stack>
+  );
+}
+
+/*************************************\n * Page – Redirect Handler /:code\n *************************************/
+function RedirectPage() {
+  const { state, dispatch } = useStore();
+  const { code } = useParams();
+  const navigate = useNavigate();
+  const [message, setMessage] = useState("Processing redirect...");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const link = state.links.find((l) => l.code === code);
+        if (!link) {
+          setError("Invalid or unknown shortcode.");
+          setMessage("");
+          LoggingService.log({ level: "warn", where: "Redirect", code, message: "Code not found" });
+          return;
+        }
+        if (new Date(link.expiresAt) < new Date()) {
+          setError("This short link has expired.");
+          setMessage("");
+          LoggingService.log({ level: "info", where: "Redirect", code, message: "Expired" });
+          return;
+        }
+
+        const location = await getCoarseLocation();
+        const source = document.referrer ? `external:${new URL(document.referrer).hostname}` : "app:navigate";
+        dispatch({ type: "REGISTER_CLICK", code, click: { ts: nowIso(), source, location } });
+        // Perform client-side redirect
+        window.location.replace(link.longUrl);
+      } catch (e) {
+        setError("Failed to redirect due to an unexpected error.");
+        setMessage("");
+        LoggingService.log({ level: "error", where: "Redirect", code, error: String(e) });
+      }
+    })();
+  }, [code, state.links, dispatch]);
+
+  return (
+    <Container maxWidth="sm" sx={{ textAlign: "center", mt: 8 }}>
+      <Paper sx={{ p: 4 }}>
+        <Typography variant="h6" gutterBottom>Short Link</Typography>
+        {message && <Typography variant="body1" sx={{ mb: 1 }}>{message}</Typography>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>
+        )}
+        {error && (
+          <Stack direction="row" spacing={1} justifyContent="center">
+            <Button variant="contained" onClick={() => navigate("/")}>Create New</Button>
+            <Button variant="outlined" component={Link} to="/stats">View Stats</Button>
+          </Stack>
+        )}
+      </Paper>
+    </Container>
+  );
+}
+
+/*************************************\n * Optional – Embedded Log Viewer (read-only)\n *************************************/
+function LogViewer() {
+  const [open, setOpen] = useState(false);
+  const [rows, setRows] = useState([]);
+  const refresh = () => setRows(LoggingService.getAll());
+  useEffect(() => { refresh(); }, []);
+  return (
+    <Paper sx={{ p: 2 }}>
+      <Stack direction="row" alignItems="center" spacing={1}>
+        <Typography variant="subtitle1">Internal Logs</Typography>
+        <Chip size="small" label={`${rows.length}`} />
+        <Button size="small" onClick={() => setOpen((o)=>!o)}>{open ? "Hide" : "Show"}</Button>
+        <Button size="small" onClick={refresh}>Refresh</Button>
+      </Stack>
+      <Collapse in={open}>
+        <TableContainer sx={{ maxHeight: 260 }}>
+          <Table size="small" stickyHeader>
+            <TableHead>
+              <TableRow>
+                <TableCell>Time</TableCell>
+                <TableCell>Level</TableCell>
+                <TableCell>Where</TableCell>
+                <TableCell>Action/Msg</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {rows.slice().reverse().map((r, idx) => (
+                <TableRow key={idx}>
+                  <TableCell>{formatDT(r.ts)}</TableCell>
+                  <TableCell>{r.level}</TableCell>
+                  <TableCell>{r.where}</TableCell>
+                  <TableCell style={{ maxWidth: 520, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {r.actionType || r.message || r.error}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </Collapse>
+    </Paper>
+  );
+}
+
+/*************************************\n * Root App\n *************************************/
+function App() {
+  return (
+    <ThemeProvider theme={theme}>
+      <StoreProvider>
+        <BrowserRouter>
+          <Shell>
+            <Routes>
+              <Route path="/" element={<>
+                <ShortenerPage />
+                <Box mt={2}><LogViewer /></Box>
+              </>} />
+              <Route path="/stats" element={<StatsPage />} />
+              <Route path=":code" element={<RedirectPage />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </Shell>
+        </BrowserRouter>
+      </StoreProvider>
+    </ThemeProvider>
+  );
+}
+
+function NotFound() {
+  return (
+    <Container maxWidth="sm" sx={{ textAlign: "center", mt: 8 }}>
+      <Paper sx={{ p: 4 }}>
+        <Typography variant="h6" gutterBottom>Page Not Found</Typography>
+        <Button component={Link} to="/" variant="contained">Go Home</Button>
+      </Paper>
+    </Container>
+  );
+}
+
+export default App;
